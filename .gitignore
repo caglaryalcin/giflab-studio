@@ -46,6 +46,9 @@ next-env.d.ts
 .claude/skills/release/
 
 # Local temp files
+.local/
+test-results/
+playwright-report/
 temp/
 data/collections.json
 data/cache/

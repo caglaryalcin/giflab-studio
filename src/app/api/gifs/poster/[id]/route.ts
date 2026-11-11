@@ -1,10 +1,10 @@
 import { findGifFileById } from "@/lib/gif-catalog";
-import { createGifPoster } from "@/lib/gif-variant";
+import { createGifPoster, readGifPreviewSize } from "@/lib/gif-variant";
 
 export const runtime = "nodejs";
 
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
   const { id } = await context.params;
@@ -17,7 +17,7 @@ export async function GET(
   let poster: Buffer;
 
   try {
-    poster = await createGifPoster(item);
+    poster = await createGifPoster(item, readGifPreviewSize(request));
   } catch {
     return new Response("Poster unavailable", { status: 422 });
   }

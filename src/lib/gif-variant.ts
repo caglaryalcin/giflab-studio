@@ -2,6 +2,9 @@ import { readFile } from "node:fs/promises";
 import sharp from "sharp";
 import type { ArchiveItem } from "@/lib/gif-catalog";
 import { getGifCacheFile, writeCacheFile } from "@/lib/gif-cache";
+import { colorDistance, createColorReplacer, type Rgb } from "@/lib/gif-color";
+import { isGifColorAnalysis } from "@/lib/gif-analysis";
+import { readGifStructure, recolorGifPalette, setGifTiming } from "@/lib/gif-palette";
 import { findVariant, variantRecipes } from "@/lib/color-variants";
 import type {
   GifColorAnalysis,
@@ -13,13 +16,10 @@ import type {
   StrokeWeight,
 } from "@/types";
 
-export type ExportVariantMode = "original" | "tint" | "hue";
+// Archive files must remain replaceable/deletable while the studio is running.
+sharp.cache({ files: 0 });
 
-type Rgb = {
-  r: number;
-  g: number;
-  b: number;
-};
+export type ExportVariantMode = "original" | "tint" | "hue";
 
 type Hsl = {
   h: number;
@@ -45,25 +45,14 @@ type InternalColorSlot = GifColorSlot & {
   rgb: Rgb;
 };
 
-const backgroundLuminance = 248;
-const colorDistanceLimit = 118;
-const replacementSourceDistanceLimit = 64;
 const analysisTargetPixels = readPositiveIntegerEnv("GIF_ANALYSIS_TARGET_PIXELS", 1400000, 250000);
 const analysisCacheLimit = readPositiveIntegerEnv("GIF_ANALYSIS_CACHE_ITEMS", 48, 4);
 const previewCacheLimit = readPositiveIntegerEnv("GIF_PREVIEW_CACHE_ITEMS", 12, 2);
-const previewFrameLimit = readPositiveIntegerEnv("GIF_PREVIEW_MAX_FRAMES", 48, 12);
-const decodedCacheLimit = readPositiveIntegerEnv("GIF_DECODE_CACHE_ITEMS", 2, 1);
-const decodedCacheMs = readPositiveIntegerEnv("GIF_DECODE_CACHE_MS", 3000, 500);
+const previewFrameLimit = readPositiveIntegerEnv("GIF_PREVIEW_MAX_FRAMES", 0, 0);
 
 const analysisCache = new Map<string, Promise<GifColorAnalysis>>();
 const previewCache = new Map<string, Promise<GifPreviewFrameData>>();
-const decodedCache = new Map<
-  string,
-  {
-    promise: Promise<DecodedGif>;
-    timeout: ReturnType<typeof setTimeout>;
-  }
->();
+const editedPreviewCache = new Map<string, Promise<GifPreviewFrameData>>();
 
 export function analyzeGif(item: ArchiveItem): Promise<GifColorAnalysis> {
   return rememberPromise(
@@ -82,15 +71,33 @@ export function analyzeGif(item: ArchiveItem): Promise<GifColorAnalysis> {
 }
 
 async function analyzeGifUncached(item: ArchiveItem): Promise<GifColorAnalysis> {
-  const decoded = await readDecodedGif(item);
-  const slots = extractColorSlots(decoded.data, getAnalysisPixelStride(decoded));
-
-  return createColorAnalysis(item, slots);
+  const input = await readFile(item.absolutePath);
+  const structure = readGifStructure(input);
+  const sampleCount = Math.min(12, structure.frames.length);
+  const samples: Buffer[] = [];
+  const framePixels = structure.width * structure.height;
+  const stride = Math.max(1, Math.ceil(framePixels * sampleCount / analysisTargetPixels));
+  for (let sample = 0; sample < sampleCount; sample += 1) {
+    const page = sampleCount === 1 ? 0 : Math.round(sample * (structure.frames.length - 1) / (sampleCount - 1));
+    const data = await sharp(input, { page, pages: 1, limitInputPixels: false }).ensureAlpha().raw().toBuffer();
+    const sampled = Buffer.alloc(Math.ceil(framePixels / stride) * 4);
+    for (let pixel = 0, target = 0; pixel < framePixels; pixel += stride, target += 4) {
+      data.copy(sampled, target, pixel * 4, pixel * 4 + 4);
+    }
+    samples.push(sampled);
+  }
+  const slots = extractColorSlots(Buffer.concat(samples));
+  return createColorAnalysis(item, slots, {
+    width: structure.width, height: structure.height, frames: structure.frames.length,
+    duration: structure.frames.reduce((total, frame) => total + Math.max(20, frame.delay), 0),
+    loop: structure.loop === null || structure.loop === 0 ? structure.loop : structure.loop + 1,
+  });
 }
 
 function createColorAnalysis(
   item: ArchiveItem,
   slots: InternalColorSlot[],
+  source: GifColorAnalysis["source"],
 ): GifColorAnalysis {
   return {
     itemId: item.id,
@@ -103,6 +110,7 @@ function createColorAnalysis(
       isStroke: slot.isStroke,
     })),
     stroke: "regular",
+    source,
   };
 }
 
@@ -110,15 +118,22 @@ export async function createEditedGif(
   item: ArchiveItem,
   request: GifEditorRequest,
 ): Promise<Buffer> {
-  const decoded = await decodeGifUncached(item);
-  const slots = extractColorSlots(decoded.data);
+  const input = await readFile(item.absolutePath);
+  const analysis = await analyzeGif(item);
+  const slots = analysis.colors.map((slot) => ({ ...slot, rgb: hexToRgb(slot.hex) }));
   const replacements = createReplacementMap(Array.isArray(request.colors) ? request.colors : []);
   const stroke = normalizeStroke(request.stroke);
-  const strokeSlot = slots.find((slot) => slot.isStroke) ?? slots[0];
-  const strokeMask = strokeSlot ? createStrokeMask(decoded.data, slots, strokeSlot) : null;
   const exportSettings = normalizeExportSettings(request.export);
+  const recolored = replacements.size === 0 ? input : recolorGifPalette(input, createColorReplacer(slots, replacements));
 
-  applyColorReplacements(decoded.data, slots, replacements);
+  if (stroke === "regular" && (!exportSettings || (exportSettings.size === 0 && exportSettings.backgroundMode !== "solid"))) {
+    return exportSettings ? setGifTiming(recolored, exportSettings.delay, exportSettings.loop) : recolored;
+  }
+
+  const decoded = await decodeGifUncached(item, recolored);
+  const strokeSlot = stroke !== "regular" ? slots.find((slot) => slot.isStroke) : undefined;
+  const original = strokeSlot ? await decodeGifUncached(item, input) : null;
+  const strokeMask = strokeSlot && original ? createStrokeMask(original.data, slots, strokeSlot) : null;
 
   if (strokeMask && strokeSlot) {
     applyStrokeWeight(decoded.data, strokeMask, decoded, stroke);
@@ -134,9 +149,24 @@ export async function createEditedGif(
   return encodeGif(decoded);
 }
 
+export function readGifPreviewSize(request: Request): number | undefined {
+  const value = new URL(request.url).searchParams.get("size");
+  if (!value) return undefined;
+  const size = Number(value);
+  return Number.isInteger(size) && size > 0 ? Math.max(16, Math.min(512, size)) : undefined;
+}
+
+export function createEditedGifPreview(item: ArchiveItem, request: GifEditorRequest, maxSize = 240): Promise<GifPreviewFrameData> {
+  const key = `${createItemCacheKey(item)}:${maxSize}:${JSON.stringify({ colors: request.colors, stroke: request.stroke })}`;
+  return rememberPromise(editedPreviewCache, key, 2, async () => {
+    const input = await createEditedGif(item, { colors: request.colors, stroke: request.stroke });
+    return createPreviewFromInput(item, input, maxSize);
+  });
+}
+
 export async function createGifPreview(
   item: ArchiveItem,
-  maxSize = 180,
+  maxSize = 240,
 ): Promise<GifPreviewFrameData> {
   return rememberPromise(
     previewCache,
@@ -147,29 +177,25 @@ export async function createGifPreview(
       const cached = await readJsonCache(cachePath, isGifPreviewFrameData);
       if (cached) return cached;
 
-      const decoded = await readDecodedGif(item);
-      const preview = await createPreviewFromDecoded(item, decoded, maxSize);
+      const preview = await createPreviewFromInput(item, item.absolutePath, maxSize);
       await writeJsonCache(cachePath, preview);
       return preview;
     },
   );
 }
 
-async function createPreviewFromDecoded(
+async function createPreviewFromInput(
   item: ArchiveItem,
-  decoded: DecodedGif,
+  input: string | Buffer,
   maxSize: number,
 ): Promise<GifPreviewFrameData> {
-  const { data, info } = await sharp(decoded.data, {
-    animated: decoded.pages > 1,
+  const bytes = typeof input === "string" ? await readFile(input) : input;
+  const pipeline = sharp(bytes, {
+    animated: true,
     limitInputPixels: false,
-    raw: {
-      channels: 4,
-      height: decoded.height,
-      pageHeight: decoded.pageHeight,
-      width: decoded.width,
-    },
-  })
+  });
+  const metadata = await pipeline.metadata();
+  const { data, info } = await pipeline
     .resize({
       fit: "inside",
       height: maxSize,
@@ -183,14 +209,14 @@ async function createPreviewFromDecoded(
     pageHeight?: number;
     pages?: number;
   };
-  const pages = frameInfo.pages ?? decoded.pages;
+  const pages = frameInfo.pages ?? metadata.pages ?? 1;
   const pageHeight = frameInfo.pageHeight ?? Math.max(1, Math.round(info.height / pages));
   const compacted = compactPreviewFrames(
     data,
     info.width,
     pageHeight,
     pages,
-    normalizeDelay(decoded.delay, pages),
+    normalizeDelay(metadata.delay, pages),
   );
 
   return {
@@ -208,7 +234,7 @@ export async function createGifPoster(item: ArchiveItem, maxSize = 146): Promise
   const cached = await readBufferCache(cachePath);
   if (cached) return cached;
 
-  const poster = await sharp(item.absolutePath, {
+  const poster = await sharp(await readFile(item.absolutePath), {
     limitInputPixels: false,
   })
     .resize({
@@ -234,7 +260,7 @@ export async function createGifVariant(
   variantId: string,
 ): Promise<Buffer> {
   if (mode === "original") {
-    return sharp(item.absolutePath, { animated: true }).gif({ reuse: true }).toBuffer();
+    return readFile(item.absolutePath);
   }
 
   const variant = findVariant(variantId);
@@ -255,40 +281,8 @@ export function createEditorFileName(originalFileName: string, stroke: StrokeWei
   return `${base}-edited-${stroke}.gif`;
 }
 
-function readDecodedGif(item: ArchiveItem): Promise<DecodedGif> {
-  const key = createItemCacheKey(item);
-  const cached = decodedCache.get(key);
-
-  if (cached) {
-    decodedCache.delete(key);
-    decodedCache.set(key, cached);
-    return cached.promise;
-  }
-
-  const promise = decodeGifUncached(item).catch((error: unknown) => {
-    const entry = decodedCache.get(key);
-    if (entry?.promise === promise) {
-      clearTimeout(entry.timeout);
-      decodedCache.delete(key);
-    }
-
-    throw error;
-  });
-  const timeout = setTimeout(() => {
-    const entry = decodedCache.get(key);
-    if (entry?.promise === promise) {
-      decodedCache.delete(key);
-    }
-  }, decodedCacheMs);
-
-  decodedCache.set(key, { promise, timeout });
-  trimDecodedCache();
-
-  return promise;
-}
-
-function decodeGifUncached(item: ArchiveItem): Promise<DecodedGif> {
-  const input = sharp(item.absolutePath, {
+async function decodeGifUncached(item: ArchiveItem, buffer?: Buffer): Promise<DecodedGif> {
+  const input = sharp(buffer ?? await readFile(item.absolutePath), {
     animated: true,
     limitInputPixels: false,
   }).ensureAlpha();
@@ -323,10 +317,10 @@ function encodeGif(decoded: DecodedGif): Promise<Buffer> {
   })
     .gif({
       colours: 256,
-      dither: 0.78,
+      dither: 0,
       effort: 7,
       interFrameMaxError: 0,
-      interPaletteMaxError: 3,
+      interPaletteMaxError: 0,
       delay: decoded.delay,
       loop: decoded.loop,
       reuse: false,
@@ -337,7 +331,7 @@ function encodeGif(decoded: DecodedGif): Promise<Buffer> {
 function normalizeDelay(delay: number[] | undefined, pages: number): number[] {
   return Array.from({ length: pages }, (_, index) => {
     const value = delay?.[index] ?? delay?.[0] ?? 80;
-    return Math.max(24, value);
+    return Math.max(20, value);
   });
 }
 
@@ -348,7 +342,7 @@ function createItemCacheKey(item: ArchiveItem): string {
 function getAnalysisCachePath(item: ArchiveItem): string {
   return getGifCacheFile(
     "analysis",
-    `analysis:v2:${analysisTargetPixels}:${createItemCacheKey(item)}`,
+    `analysis:v5:${analysisTargetPixels}:${createItemCacheKey(item)}`,
     "json",
   );
 }
@@ -360,7 +354,7 @@ function getPosterCachePath(item: ArchiveItem, maxSize: number): string {
 function getPreviewCachePath(item: ArchiveItem, maxSize: number): string {
   return getGifCacheFile(
     "previews",
-    `preview:v2:${maxSize}:${previewFrameLimit}:${createItemCacheKey(item)}`,
+    `preview:v4:${maxSize}:${previewFrameLimit}:${createItemCacheKey(item)}`,
     "json",
   );
 }
@@ -401,36 +395,6 @@ async function writeJsonCache<T>(filePath: string, data: T): Promise<void> {
   }
 }
 
-function isGifColorAnalysis(value: unknown): value is GifColorAnalysis {
-  const record = toRecord(value);
-
-  return Boolean(
-    record &&
-      typeof record.itemId === "string" &&
-      isStrokeWeight(record.stroke) &&
-      Array.isArray(record.colors) &&
-      record.colors.every(isGifColorSlot),
-  );
-}
-
-function isGifColorSlot(value: unknown): value is GifColorSlot {
-  const record = toRecord(value);
-
-  return Boolean(
-    record &&
-      typeof record.id === "string" &&
-      typeof record.hex === "string" &&
-      isHexColor(record.hex) &&
-      typeof record.count === "number" &&
-      Number.isFinite(record.count) &&
-      typeof record.percentage === "number" &&
-      Number.isFinite(record.percentage) &&
-      typeof record.luminance === "number" &&
-      Number.isFinite(record.luminance) &&
-      typeof record.isStroke === "boolean",
-  );
-}
-
 function isGifPreviewFrameData(value: unknown): value is GifPreviewFrameData {
   const record = toRecord(value);
 
@@ -447,10 +411,6 @@ function isGifPreviewFrameData(value: unknown): value is GifPreviewFrameData {
       typeof record.width === "number" &&
       Number.isFinite(record.width),
   );
-}
-
-function isStrokeWeight(value: unknown): value is StrokeWeight {
-  return value === "light" || value === "regular" || value === "bold";
 }
 
 function readPositiveIntegerEnv(name: string, fallback: number, min: number): number {
@@ -494,28 +454,6 @@ function trimPromiseCache<T>(cache: Map<string, Promise<T>>, limit: number): voi
   }
 }
 
-function trimDecodedCache(): void {
-  while (decodedCache.size > decodedCacheLimit) {
-    const oldest = decodedCache.keys().next().value;
-    if (!oldest) return;
-
-    const entry = decodedCache.get(oldest);
-    if (entry) clearTimeout(entry.timeout);
-    decodedCache.delete(oldest);
-  }
-}
-
-function getAnalysisPixelStride(decoded: DecodedGif): number {
-  const pixels = Math.max(1, Math.floor(decoded.data.length / 4));
-
-  if (pixels <= analysisTargetPixels) {
-    return 1;
-  }
-
-  const stride = Math.max(1, Math.floor(pixels / analysisTargetPixels));
-  return stride % 2 === 0 ? stride + 1 : stride;
-}
-
 function compactPreviewFrames(
   data: Buffer,
   width: number,
@@ -523,7 +461,7 @@ function compactPreviewFrames(
   pages: number,
   delay: number[],
 ): { data: Buffer; delay: number[]; pages: number } {
-  if (pages <= previewFrameLimit) {
+  if (previewFrameLimit === 0 || pages <= previewFrameLimit) {
     return { data, delay, pages };
   }
 
@@ -548,7 +486,7 @@ function compactPreviewFrames(
       mergedDelay += delay[frame] ?? delay[0] ?? 80;
     }
 
-    nextDelay.push(Math.max(24, mergedDelay));
+    nextDelay.push(Math.max(20, mergedDelay));
   }
 
   return {
@@ -561,40 +499,29 @@ function compactPreviewFrames(
 function normalizeExportSettings(settings: GifExportSettings | undefined): GifExportSettings | null {
   if (!settings) return null;
 
-  const size = Number.isFinite(settings.size) ? Math.round(settings.size) : 400;
-  const delay = Number.isFinite(settings.delay) ? Math.round(settings.delay) : 2000;
+  const size = Number.isFinite(settings.size) ? Math.round(settings.size) : 0;
+  const delay = Number.isFinite(settings.delay) ? Math.round(settings.delay) : 0;
   const backgroundColor = isHexColor(settings.backgroundColor) ? normalizeHex(settings.backgroundColor) : "#ffffff";
 
   return {
     backgroundColor,
-    backgroundMode: settings.backgroundMode === "transparent" ? "transparent" : "solid",
-    delay: Math.max(120, Math.min(12000, delay)),
-    loop: settings.loop !== false,
-    size: Math.max(64, Math.min(1600, size)),
+    backgroundMode: settings.backgroundMode === "solid" || settings.backgroundMode === "transparent" ? settings.backgroundMode : "original",
+    delay: delay <= 0 ? 0 : Math.max(120, Math.min(120000, delay)),
+    loop: typeof settings.loop === "boolean" ? settings.loop : null,
+    size: size <= 0 ? 0 : Math.max(64, Math.min(1600, size)),
   };
 }
 
 function applyExportBackground(data: Buffer, settings: GifExportSettings): void {
+  if (settings.backgroundMode !== "solid") return;
   const background = hexToRgb(settings.backgroundColor);
 
   for (let index = 0; index < data.length; index += 4) {
     const alpha = data[index + 3];
-    const pixel = {
-      r: data[index],
-      g: data[index + 1],
-      b: data[index + 2],
-    };
-
-    if (alpha < 16 || isBackgroundPixel(pixel)) {
-      if (settings.backgroundMode === "transparent") {
-        data[index + 3] = 0;
-      } else {
-        data[index] = background.r;
-        data[index + 1] = background.g;
-        data[index + 2] = background.b;
-        data[index + 3] = 255;
-      }
-    }
+    data[index] = Math.round((data[index] * alpha + background.r * (255 - alpha)) / 255);
+    data[index + 1] = Math.round((data[index + 1] * alpha + background.g * (255 - alpha)) / 255);
+    data[index + 2] = Math.round((data[index + 2] * alpha + background.b * (255 - alpha)) / 255);
+    data[index + 3] = 255;
   }
 }
 
@@ -602,6 +529,7 @@ async function resizeDecodedGif(
   decoded: DecodedGif,
   settings: GifExportSettings,
 ): Promise<DecodedGif> {
+  if (settings.size === 0) return decoded;
   const background = hexToRgb(settings.backgroundColor);
   const { data, info } = await sharp(decoded.data, {
     animated: decoded.pages > 1,
@@ -650,8 +578,8 @@ function applyExportTiming(decoded: DecodedGif, settings: GifExportSettings): vo
   const targetDuration = Math.max(120, settings.delay);
   const scale = sourceDuration > 0 ? targetDuration / sourceDuration : 1;
 
-  decoded.delay = sourceDelay.map((delay) => Math.max(20, Math.round(delay * scale)));
-  decoded.loop = settings.loop ? 0 : 1;
+  if (settings.delay > 0) decoded.delay = sourceDelay.map((delay) => Math.max(20, Math.round(delay * scale / 10) * 10));
+  if (settings.loop !== null) decoded.loop = settings.loop ? 0 : 1;
 }
 
 function isBackgroundPixel(pixel: Rgb): boolean {
@@ -691,42 +619,22 @@ function extractColorSlots(data: Buffer, pixelStride = 1): InternalColorSlot[] {
     const r = data[index];
     const g = data[index + 1];
     const b = data[index + 2];
-    const hsl = rgbToHsl({ r, g, b });
-    const luminance = getLuminance(r, g, b);
-
-    if (luminance > backgroundLuminance && hsl.s < 0.18) {
-      continue;
-    }
-
     paintedPixels += 1;
-    const bucket = quantizeRgb({ r, g, b });
-    const key = rgbToHex(bucket);
+    const key = rgbToHex({ r, g, b });
     const current = buckets.get(key);
 
     if (current) {
-      current.r += r;
-      current.g += g;
-      current.b += b;
       current.count += 1;
     } else {
       buckets.set(key, { r, g, b, count: 1 });
     }
   }
 
-  const merged = mergeColorFamilies(mergeBuckets([...buckets.values()].map((bucket) => ({
-    r: Math.round(bucket.r / bucket.count),
-    g: Math.round(bucket.g / bucket.count),
-    b: Math.round(bucket.b / bucket.count),
-    count: bucket.count,
-  })))).filter((bucket) => bucket.count >= Math.max(140, paintedPixels * 0.002));
-
-  const dark = merged
-    .filter((bucket) => isLikelyStrokeColor(bucket))
+  const merged = mergeBuckets([...buckets.values()])
+    .filter((bucket) => bucket.count >= Math.max(2, paintedPixels * 0.002))
     .sort((a, b) => b.count - a.count);
-  const chromatic = merged
-    .filter((bucket) => !isLikelyStrokeColor(bucket))
-    .sort((a, b) => b.count - a.count);
-  const ordered = [...dark.slice(0, 1), ...chromatic].slice(0, 6);
+  const stroke = merged.find((bucket) => isLikelyStrokeColor(bucket));
+  const ordered = (stroke ? [stroke, ...merged.filter((bucket) => bucket !== stroke)] : merged).slice(0, 12);
 
   return ordered.map((bucket, index) => {
     const rgb = { r: bucket.r, g: bucket.g, b: bucket.b };
@@ -748,61 +656,18 @@ function mergeBuckets(buckets: ColorBucket[]): ColorBucket[] {
   const groups: ColorBucket[] = [];
 
   for (const bucket of buckets.sort((a, b) => b.count - a.count)) {
-    const target = groups.find((group) => colorDistance(group, bucket) < 44);
+    const target = groups.find((group) => colorDistance(group, bucket) < 18);
 
     if (target) {
-      const count = target.count + bucket.count;
-      target.r = Math.round((target.r * target.count + bucket.r * bucket.count) / count);
-      target.g = Math.round((target.g * target.count + bucket.g * bucket.count) / count);
-      target.b = Math.round((target.b * target.count + bucket.b * bucket.count) / count);
-      target.count = count;
+      // Keep the most frequent actual RGB value as the swatch. Averaging
+      // creates a color which may not occur anywhere in the GIF.
+      target.count += bucket.count;
     } else {
       groups.push({ ...bucket });
     }
   }
 
   return groups;
-}
-
-function mergeColorFamilies(buckets: ColorBucket[]): ColorBucket[] {
-  const groups: ColorBucket[] = [];
-
-  for (const bucket of buckets.sort((a, b) => b.count - a.count)) {
-    const target = groups.find((group) => shouldMergeColorFamily(group, bucket));
-
-    if (target) {
-      mergeBucketInto(target, bucket);
-    } else {
-      groups.push({ ...bucket });
-    }
-  }
-
-  return groups;
-}
-
-function mergeBucketInto(target: ColorBucket, bucket: ColorBucket): void {
-  const count = target.count + bucket.count;
-  target.r = Math.round((target.r * target.count + bucket.r * bucket.count) / count);
-  target.g = Math.round((target.g * target.count + bucket.g * bucket.count) / count);
-  target.b = Math.round((target.b * target.count + bucket.b * bucket.count) / count);
-  target.count = count;
-}
-
-function shouldMergeColorFamily(a: Rgb, b: Rgb): boolean {
-  const aHsl = rgbToHsl(a);
-  const bHsl = rgbToHsl(b);
-  const aLuminance = getLuminance(a.r, a.g, a.b);
-  const bLuminance = getLuminance(b.r, b.g, b.b);
-
-  if (isLikelyNeutralStroke(aHsl, aLuminance) && isLikelyNeutralStroke(bHsl, bLuminance)) {
-    return colorDistance(a, b) < 150;
-  }
-
-  if (aHsl.s < 0.2 || bHsl.s < 0.2) {
-    return colorDistance(a, b) < 62;
-  }
-
-  return hueDistance(aHsl.h, bHsl.h) <= 34 && Math.abs(aHsl.s - bHsl.s) <= 0.62;
 }
 
 function isLikelyStrokeColor(color: Rgb): boolean {
@@ -814,75 +679,6 @@ function isLikelyStrokeColor(color: Rgb): boolean {
 
 function isLikelyNeutralStroke(hsl: Hsl, luminance: number): boolean {
   return hsl.s < 0.26 && luminance < 188;
-}
-
-function applyColorReplacements(
-  data: Buffer,
-  slots: InternalColorSlot[],
-  replacements: Map<string, Rgb>,
-): void {
-  if (slots.length === 0) return;
-
-  const slotReplacements = createSlotReplacementMap(slots, replacements);
-  if (slotReplacements.size === 0) return;
-
-  for (let index = 0; index < data.length; index += 4) {
-    const alpha = data[index + 3];
-    if (alpha < 8) continue;
-
-    const pixel = {
-      r: data[index],
-      g: data[index + 1],
-      b: data[index + 2],
-    };
-    const slot = findNearestSlot(pixel, slots);
-    if (!slot || slot.distance > colorDistanceLimit) continue;
-
-    const target = slotReplacements.get(normalizeHex(slot.slot.hex));
-    if (!target) continue;
-
-    const shifted = shiftPixelToTarget(pixel, slot.slot.rgb, target);
-    data[index] = shifted.r;
-    data[index + 1] = shifted.g;
-    data[index + 2] = shifted.b;
-  }
-}
-
-function createSlotReplacementMap(
-  slots: InternalColorSlot[],
-  replacements: Map<string, Rgb>,
-): Map<string, Rgb> {
-  const map = new Map<string, Rgb>();
-  const replacementEntries = [...replacements.entries()].map(([source, target]) => ({
-    source: hexToRgb(source),
-    target,
-  }));
-
-  for (const slot of slots) {
-    const slotHex = normalizeHex(slot.hex);
-    const direct = replacements.get(slotHex);
-
-    if (direct) {
-      map.set(slotHex, direct);
-      continue;
-    }
-
-    let nearest: { distance: number; target: Rgb } | null = null;
-
-    for (const replacement of replacementEntries) {
-      const distance = colorDistance(slot.rgb, replacement.source);
-
-      if (!nearest || distance < nearest.distance) {
-        nearest = { distance, target: replacement.target };
-      }
-    }
-
-    if (nearest && nearest.distance <= replacementSourceDistanceLimit) {
-      map.set(slotHex, nearest.target);
-    }
-  }
-
-  return map;
 }
 
 function createStrokeMask(
@@ -923,6 +719,8 @@ function applyStrokeWeight(
   decoded: DecodedGif,
   stroke: StrokeWeight,
 ): void {
+  if (stroke === "regular") return;
+
   for (let pixelIndex = 0; pixelIndex < strokeMask.length; pixelIndex += 1) {
     if (!strokeMask[pixelIndex]) continue;
 
@@ -961,18 +759,6 @@ function toneStrokePixel(pixel: Rgb, stroke: StrokeWeight): Rgb {
       h: hsl.h,
       s: clamp(hsl.s * 0.9, 0, 1),
       l: clamp(hsl.l + 0.25, 0.04, 0.96),
-    });
-  }
-
-  if (stroke === "regular") {
-    if (isNeutralStroke) {
-      return mixRgb(pixel, { r: 0, g: 2, b: 18 }, isNeutralDark ? 0.38 : 0.28);
-    }
-
-    return hslToRgb({
-      h: hsl.h,
-      s: clamp(hsl.s * 1.04, 0, 1),
-      l: clamp(hsl.l - 0.045, 0.02, 0.94),
     });
   }
 
@@ -1111,16 +897,6 @@ function toRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function quantizeRgb({ r, g, b }: Rgb): Rgb {
-  const step = 24;
-
-  return {
-    r: Math.min(255, Math.round(r / step) * step),
-    g: Math.min(255, Math.round(g / step) * step),
-    b: Math.min(255, Math.round(b / step) * step),
-  };
-}
-
 function findNearestSlot(pixel: Rgb, slots: InternalColorSlot[]) {
   let nearest: { distance: number; slot: InternalColorSlot } | null = null;
 
@@ -1132,32 +908,6 @@ function findNearestSlot(pixel: Rgb, slots: InternalColorSlot[]) {
   }
 
   return nearest;
-}
-
-function shiftPixelToTarget(pixel: Rgb, source: Rgb, target: Rgb): Rgb {
-  const sourceHsl = rgbToHsl(source);
-  const pixelHsl = rgbToHsl(pixel);
-  const targetHsl = rgbToHsl(target);
-  const lightnessDelta = pixelHsl.l - sourceHsl.l;
-
-  return hslToRgb({
-    h: targetHsl.h,
-    s: Math.max(targetHsl.s, pixelHsl.s * 0.5),
-    l: clamp(targetHsl.l + lightnessDelta, 0.02, 0.98),
-  });
-}
-
-function colorDistance(a: Rgb, b: Rgb): number {
-  const dr = a.r - b.r;
-  const dg = a.g - b.g;
-  const db = a.b - b.b;
-
-  return Math.sqrt(dr * dr + dg * dg + db * db);
-}
-
-function hueDistance(a: number, b: number): number {
-  const distance = Math.abs(a - b) % 360;
-  return Math.min(distance, 360 - distance);
 }
 
 function getLuminance(r: number, g: number, b: number): number {

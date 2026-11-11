@@ -10,7 +10,16 @@ export async function GET(request: NextRequest) {
 
   if (refresh) {
     const job = startGifIndexJob((reportProgress) => refreshGifArchive(reportProgress));
-    void job.promise;
+    const status = await job.promise;
+    if (status.phase !== "ready") {
+      return Response.json(
+        { error: status.error || status.message || "Catalog refresh failed" },
+        {
+          status: status.phase === "paused" ? 409 : 500,
+          headers: { "Cache-Control": "no-store" },
+        },
+      );
+    }
   }
 
   const response = await getGifCatalog({

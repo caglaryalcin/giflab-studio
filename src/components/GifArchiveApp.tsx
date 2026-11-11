@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
+import { isGifColorAnalysis, loadGifColorAnalysis } from "@/lib/gif-analysis";
 import {
   useEffect,
   useCallback,
@@ -138,6 +139,7 @@ const colorPickerPalette = [
 const clientAnalysisCacheLimit = 80;
 const clientPreviewCacheLimit = 20;
 const catalogPageSize = 120;
+const gifPreviewCache = new Map<string, GifPreviewFrameData>();
 
 export function GifArchiveApp({ initialCategories, initialItems, initialTotal }: GifArchiveAppProps) {
   const [items, setItems] = useState<GifItem[]>(initialItems);
@@ -175,6 +177,8 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
   const [stroke, setStroke] = useState<StrokeWeight>("regular");
   const [analysisLoading, setAnalysisLoading] = useState(false);
+  const [analysisError, setAnalysisError] = useState("");
+  const [analysisRevision, setAnalysisRevision] = useState(0);
   const [previewFrames, setPreviewFrames] = useState<GifPreviewFrameData | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [photoBackdropEnabled, setPhotoBackdropEnabled] = useState(false);
@@ -182,13 +186,14 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
   const [photoPreviewProgress, setPhotoPreviewProgress] = useState(0);
   const [photoPreviewSeek, setPhotoPreviewSeek] = useState({ progress: 0, version: 0 });
   const [theme, setTheme] = useState<ThemeMode>("light");
-  const [exportBackgroundMode, setExportBackgroundMode] = useState<GifBackgroundMode>("solid");
+  const [exportBackgroundMode, setExportBackgroundMode] = useState<GifBackgroundMode>("original");
   const [exportBackgroundColor, setExportBackgroundColor] = useState("#ffffff");
   const [exportDelay, setExportDelay] = useState(2000);
-  const [exportLoop, setExportLoop] = useState(true);
+  const [exportLoop, setExportLoop] = useState<boolean | null>(null);
+  const [sourceInfo, setSourceInfo] = useState<(GifColorAnalysis["source"] & { itemId: string }) | null>(null);
   const colorPickerRef = useRef<HTMLDivElement | null>(null);
   const analysisCacheRef = useRef(new Map<string, GifColorAnalysis>());
-  const previewCacheRef = useRef(new Map<string, GifPreviewFrameData>());
+  const previewCacheRef = useRef(gifPreviewCache);
   const collectionsLoadedRef = useRef(false);
   const catalogReplaceRequestIdRef = useRef(0);
   const catalogAppendRequestIdRef = useRef(0);
@@ -546,6 +551,7 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
       setColorPickerOpen(false);
       setStroke("regular");
       setAnalysisLoading(false);
+      setAnalysisError("");
       return;
     }
 
@@ -558,12 +564,17 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
       setColorSlots(data.colors);
       setColorTargets(nextTargets);
       setActiveColor(normalizeHex(data.colors[0]?.hex ?? ""));
+      setSourceInfo({ ...data.source, itemId: data.itemId });
+      setExportDelay(data.source.duration);
+      setExportLoop(null);
+      setExportBackgroundMode("original");
     }
 
     setError("");
+    setAnalysisError("");
     setStroke("regular");
 
-    if (cachedAnalysis) {
+    if (isGifColorAnalysis(cachedAnalysis)) {
       applyAnalysis(cachedAnalysis);
       setAnalysisLoading(false);
       return;
@@ -574,16 +585,12 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
 
     async function loadAnalysis() {
       try {
-        const response = await fetch(createGifProcessingUrl("analyze", analysisRequestItem), {
-          cache: "force-cache",
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          throw new Error(`Color scan failed: ${response.status}`);
-        }
-
-        const data = (await response.json()) as GifColorAnalysis;
+        const data = await loadGifColorAnalysis(
+          createGifProcessingUrl("analyze", analysisRequestItem),
+          analysisRequestItem.id,
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
         rememberClientCache(
           analysisCacheRef.current,
           analysisCacheKey,
@@ -597,7 +604,7 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
           setColorTargets({});
           setActiveColor("");
           setColorPickerOpen(false);
-          setError(requestError instanceof Error ? requestError.message : "Color scan failed");
+          setAnalysisError(requestError instanceof Error ? requestError.message : "Color analysis failed");
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -611,8 +618,12 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
     return () => {
       controller.abort();
     };
-  }, [selectedItem]);
+  }, [selectedItem, analysisRevision]);
 
+  const editorPayload = useMemo(
+    () => createEditorPayload(colorSlots, colorTargets, stroke),
+    [colorSlots, colorTargets, stroke],
+  );
   useEffect(() => {
     const previewItem = selectedItem;
 
@@ -623,7 +634,9 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
     }
 
     const previewRequestItem: GifItem = previewItem;
-    const previewCacheKey = createGifProcessingCacheKey(previewRequestItem);
+    const changes = sourceInfo?.itemId === previewItem.id ? editorPayload : { colors: [], stroke: "regular" };
+    const isEdited = changes.colors.length > 0 || changes.stroke !== "regular";
+    const previewCacheKey = createGifProcessingCacheKey(previewRequestItem) + (isEdited ? JSON.stringify(changes) : "");
     const cachedPreview = previewCacheRef.current.get(previewCacheKey);
 
     if (cachedPreview) {
@@ -633,13 +646,16 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
     }
 
     const controller = new AbortController();
-    setPreviewFrames(null);
+    setPreviewFrames((current) => current?.itemId === previewItem.id ? current : null);
     setPreviewLoading(true);
 
     async function loadPreviewFrames() {
       try {
         const response = await fetch(createGifProcessingUrl("preview", previewRequestItem), {
-          cache: "force-cache",
+          method: isEdited ? "POST" : "GET",
+          cache: isEdited ? "no-store" : "force-cache",
+          headers: isEdited ? { "Content-Type": "application/json" } : undefined,
+          body: isEdited ? JSON.stringify(changes) : undefined,
           signal: controller.signal,
         });
 
@@ -667,38 +683,30 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
       }
     }
 
-    void loadPreviewFrames();
+    const timer = window.setTimeout(() => { void loadPreviewFrames(); }, isEdited ? 180 : 0);
 
     return () => {
+      window.clearTimeout(timer);
       controller.abort();
     };
-  }, [selectedItem]);
-
-  useEffect(() => {
-    if (!previewFrames) return;
-    setExportDelay(getPreviewDuration(previewFrames));
-  }, [previewFrames]);
+  }, [selectedItem, editorPayload, sourceInfo?.itemId]);
 
   useEffect(() => {
     setPhotoPreviewPlaying(true);
     setPhotoPreviewProgress(0);
     setPhotoPreviewSeek((current) => ({ progress: 0, version: current.version + 1 }));
-  }, [selectedItem?.id, previewFrames]);
+  }, [selectedItem?.id]);
 
-  const editorPayload = useMemo(
-    () => createEditorPayload(colorSlots, colorTargets, stroke),
-    [colorSlots, colorTargets, stroke],
-  );
   const hasEditorChanges = editorPayload.colors.length > 0 || stroke !== "regular";
   const exportSettings = useMemo<GifExportSettings>(
     () => ({
       backgroundColor: exportBackgroundColor,
       backgroundMode: exportBackgroundMode,
-      delay: exportDelay,
+      delay: exportDelay === sourceInfo?.duration ? 0 : exportDelay,
       loop: exportLoop,
-      size: 400,
+      size: 0,
     }),
-    [exportBackgroundColor, exportBackgroundMode, exportDelay, exportLoop],
+    [exportBackgroundColor, exportBackgroundMode, exportDelay, exportLoop, sourceInfo?.duration],
   );
   const photoPreviewProgressStyle = useMemo(
     () =>
@@ -709,7 +717,7 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
   );
 
   const canEditSelected = Boolean(selectedItem && selectedItem.origin === "archive");
-  const canExportVariant = canEditSelected && colorSlots.length > 0 && !analysisLoading;
+  const canExportVariant = canEditSelected && sourceInfo?.itemId === selectedItem?.id && !analysisLoading && !analysisError;
   const activeSlot = useMemo(
     () => colorSlots.find((slot) => normalizeHex(slot.hex) === activeColor) ?? colorSlots[0],
     [activeColor, colorSlots],
@@ -1023,8 +1031,10 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
               <span>Compact</span>
             </button>
             <button
+              aria-busy={loading}
               aria-label="Refresh catalog"
               className="gif-square-button"
+              disabled={loading}
               onClick={() => {
                 catalogPageCacheRef.current.clear();
                 void requestCatalogPage({
@@ -1035,7 +1045,7 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                   queryText: query.trim(),
                 });
               }}
-              title="Refresh catalog"
+              title={loading ? "Refreshing catalog" : "Refresh catalog"}
               type="button"
             >
               <RefreshCw className={loading ? "is-spinning" : ""} size={18} />
@@ -1382,15 +1392,12 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                       {previewLoading ? <span className="gif-preview__badge">Preparing</span> : null}
                       <GifCanvasPreview
                         alt={selectedItem.title}
-                        colorSlots={colorSlots}
-                        colorTargets={colorTargets}
                         fallbackSrc={previewImageSrc}
                         onProgressChange={setPhotoPreviewProgress}
                         playing={photoPreviewPlaying}
                         preview={previewFrames}
                         seekProgress={photoPreviewSeek.progress}
                         seekVersion={photoPreviewSeek.version}
-                        stroke={stroke}
                       />
                     </div>
 
@@ -1458,13 +1465,29 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                     <div className="gif-color-slots" aria-label="Detected colors">
                       {analysisLoading ? (
                         <span className="gif-editor-note">Detecting</span>
+                      ) : analysisError ? (
+                        <div className="gif-analysis-error" role="alert">
+                          <span>{analysisError}</span>
+                          <button
+                            className="gif-action-secondary"
+                            onClick={() => {
+                              if (selectedItem) analysisCacheRef.current.delete(createGifProcessingCacheKey(selectedItem));
+                              setAnalysisRevision((current) => current + 1);
+                            }}
+                            type="button"
+                          >
+                            <RefreshCw size={15} />
+                            Retry color analysis
+                          </button>
+                        </div>
                       ) : colorSlots.length > 0 ? (
                         colorSlots.map((slot) => {
                           const sourceHex = normalizeHex(slot.hex);
+                          const targetHex = normalizeHex(colorTargets[sourceHex] ?? sourceHex);
 
                           return (
                             <button
-                              aria-label={`${slot.hex} color slot`}
+                              aria-label={`${targetHex} color slot`}
                               className={sourceHex === activeColor ? "gif-color-slot is-active" : "gif-color-slot"}
                               key={slot.id}
                               onClick={() => {
@@ -1473,11 +1496,11 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                               }}
                               style={
                                 {
-                                  "--slot-source": sourceHex,
-                                  "--slot-contrast": getContrastColor(sourceHex),
+                                  "--slot-source": targetHex,
+                                  "--slot-contrast": getContrastColor(targetHex),
                                 } as CSSProperties
                               }
-                              title={slot.hex}
+                              title={targetHex}
                               type="button"
                             >
                               {slot.isStroke ? <span /> : null}
@@ -1485,7 +1508,7 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                           );
                         })
                       ) : (
-                        <span className="gif-editor-note">No colors</span>
+                        <span className="gif-editor-note">No visible colors</span>
                       )}
                     </div>
 
@@ -1559,9 +1582,6 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                       className="gif-action-primary"
                       disabled={!canExportVariant || exporting}
                       onClick={() => {
-                        if (previewFrames) {
-                          setExportDelay(getPreviewDuration(previewFrames));
-                        }
                         setExportOpen(true);
                       }}
                       title={
@@ -1753,6 +1773,13 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                   <span className="gif-editor-label">BACKGROUND COLOR</span>
                   <div className="gif-export-segment">
                     <button
+                      className={exportBackgroundMode === "original" ? "is-active" : ""}
+                      onClick={() => setExportBackgroundMode("original")}
+                      type="button"
+                    >
+                      Original
+                    </button>
+                    <button
                       className={exportBackgroundMode === "solid" ? "is-active" : ""}
                       onClick={() => setExportBackgroundMode("solid")}
                       type="button"
@@ -1771,21 +1798,26 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                       <span className="gif-export-transparent-dot" />
                       Transparent
                     </button>
+                  </div>
+                  {exportBackgroundMode === "solid" ? (
                     <label className="gif-export-color-input" title="Solid background color">
+                      <span>Color</span>
                       <input
                         aria-label="Solid background color"
-                        disabled={exportBackgroundMode !== "solid"}
                         onChange={(event) => setExportBackgroundColor(event.target.value)}
                         type="color"
                         value={exportBackgroundColor}
                       />
+                      <span className="gif-export-color-value">
+                        {exportBackgroundColor.toUpperCase()}
+                      </span>
                     </label>
-                  </div>
+                  ) : null}
                 </section>
 
                 <NumberStepper
-                  label="DELAY"
-                  max={12000}
+                  label="DURATION"
+                  max={120000}
                   min={120}
                   onChange={setExportDelay}
                   step={250}
@@ -1795,7 +1827,7 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
 
                 <label className="gif-export-loop">
                   <input
-                    checked={exportLoop}
+                    checked={exportLoop ?? (sourceInfo?.loop === 0)}
                     onChange={(event) => setExportLoop(event.target.checked)}
                     type="checkbox"
                   />
@@ -1853,11 +1885,8 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
               >
                 <GifCanvasPreview
                   alt={`${selectedItem.title} export preview`}
-                  colorSlots={colorSlots}
-                  colorTargets={colorTargets}
                   fallbackSrc={previewImageSrc}
                   preview={previewFrames}
-                  stroke={stroke}
                 />
               </div>
 
@@ -1865,6 +1894,13 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                 <section className="gif-export-control">
                   <span className="gif-editor-label">BACKGROUND COLOR</span>
                   <div className="gif-export-segment">
+                    <button
+                      className={exportBackgroundMode === "original" ? "is-active" : ""}
+                      onClick={() => setExportBackgroundMode("original")}
+                      type="button"
+                    >
+                      Original
+                    </button>
                     <button
                       className={exportBackgroundMode === "solid" ? "is-active" : ""}
                       onClick={() => setExportBackgroundMode("solid")}
@@ -1884,21 +1920,26 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
                       <span className="gif-export-transparent-dot" />
                       Transparent
                     </button>
+                  </div>
+                  {exportBackgroundMode === "solid" ? (
                     <label className="gif-export-color-input" title="Solid background color">
+                      <span>Color</span>
                       <input
                         aria-label="Solid background color"
-                        disabled={exportBackgroundMode !== "solid"}
                         onChange={(event) => setExportBackgroundColor(event.target.value)}
                         type="color"
                         value={exportBackgroundColor}
                       />
+                      <span className="gif-export-color-value">
+                        {exportBackgroundColor.toUpperCase()}
+                      </span>
                     </label>
-                  </div>
+                  ) : null}
                 </section>
 
                 <NumberStepper
-                  label="DELAY"
-                  max={12000}
+                  label="DURATION"
+                  max={120000}
                   min={120}
                   onChange={setExportDelay}
                   step={250}
@@ -1908,7 +1949,7 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
 
                 <label className="gif-export-loop">
                   <input
-                    checked={exportLoop}
+                    checked={exportLoop ?? (sourceInfo?.loop === 0)}
                     onChange={(event) => setExportLoop(event.target.checked)}
                     type="checkbox"
                   />
@@ -1942,15 +1983,12 @@ export function GifArchiveApp({ initialCategories, initialItems, initialTotal }:
 
 type GifCanvasPreviewProps = {
   alt: string;
-  colorSlots: GifColorSlot[];
-  colorTargets: Record<string, string>;
   fallbackSrc: string;
   onProgressChange?: (progress: number) => void;
   playing?: boolean;
   preview: GifPreviewFrameData | null;
   seekProgress?: number;
   seekVersion?: number;
-  stroke: StrokeWeight;
 };
 
 type HoverAnimatedGifProps = {
@@ -1969,15 +2007,22 @@ type NumberStepperProps = {
 };
 
 function HoverAnimatedGif({ isAnimating, item }: HoverAnimatedGifProps) {
+  const artworkRef = useRef<HTMLSpanElement | null>(null);
+  const [thumbnailSize, setThumbnailSize] = useState<number | null>(null);
   const [loadedImageSrc, setLoadedImageSrc] = useState("");
-  const [posterFailed, setPosterFailed] = useState(false);
-  const [posterTimedOut, setPosterTimedOut] = useState(false);
+  const [failedImageSrc, setFailedImageSrc] = useState("");
+  const [loadedPreview, setLoadedPreview] = useState<{ cacheKey: string } | null>(null);
+  const previewCacheKey = createGifProcessingCacheKey(item, thumbnailSize ?? undefined);
+  const activePreview = loadedPreview?.cacheKey === previewCacheKey
+    ? gifPreviewCache.get(previewCacheKey) ?? null
+    : null;
 
-  const posterVersion = encodeURIComponent(`${item.updatedAt}:${item.bytes}`);
-  const posterSrc = item.origin === "archive" ? `/api/gifs/poster/${item.id}?v=${posterVersion}` : item.src;
-  const usePoster = item.origin === "archive" && !posterFailed && !posterTimedOut && !isAnimating;
-  const imageSrc = usePoster ? posterSrc : item.src;
+  const posterVersion = encodeURIComponent(`card-v2:${item.updatedAt}:${item.bytes}:${thumbnailSize}`);
+  const imageSrc = item.origin === "archive"
+    ? thumbnailSize === null ? "" : `/api/gifs/poster/${item.id}?v=${posterVersion}&size=${thumbnailSize}`
+    : item.src;
   const imageLoaded = loadedImageSrc === imageSrc;
+  const imageFailed = imageSrc !== "" && failedImageSrc === imageSrc;
   const rememberLoadedImage = useCallback((node: HTMLImageElement | null) => {
     if (node?.complete && node.naturalWidth > 0) {
       setLoadedImageSrc(imageSrc);
@@ -1985,34 +2030,88 @@ function HoverAnimatedGif({ isAnimating, item }: HoverAnimatedGifProps) {
   }, [imageSrc]);
 
   useEffect(() => {
-    if (!usePoster) return undefined;
+    const artwork = artworkRef.current;
+    if (!artwork) return undefined;
+    let resolutionQuery: MediaQueryList | null = null;
 
-    const timer = window.setTimeout(() => {
-      setPosterTimedOut(true);
-    }, 900);
+    function updateSize() {
+      if (!artwork) return;
+      const bounds = artwork.getBoundingClientRect();
+      const ratio = window.devicePixelRatio || 1;
+      const size = Math.max(16, Math.min(512, Math.round(Math.max(bounds.width, bounds.height) * ratio)));
+      setThumbnailSize(size);
+      resolutionQuery?.removeEventListener("change", updateSize);
+      resolutionQuery = window.matchMedia(`(resolution: ${ratio}dppx)`);
+      resolutionQuery.addEventListener("change", updateSize);
+    }
 
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(artwork);
+    window.addEventListener("resize", updateSize);
+    updateSize();
     return () => {
-      window.clearTimeout(timer);
+      observer.disconnect();
+      window.removeEventListener("resize", updateSize);
+      resolutionQuery?.removeEventListener("change", updateSize);
     };
-  }, [usePoster, posterSrc]);
+  }, []);
+
+  useEffect(() => {
+    if (!isAnimating || item.origin !== "archive" || thumbnailSize === null) return undefined;
+    const key = createGifProcessingCacheKey(item, thumbnailSize);
+    const controller = new AbortController();
+
+    async function loadAnimation() {
+      try {
+        const cached = gifPreviewCache.get(key);
+        if (cached) {
+          setLoadedPreview({ cacheKey: key });
+          return;
+        }
+        const response = await fetch(createGifProcessingUrl("preview", item, thumbnailSize ?? undefined), {
+          cache: "force-cache",
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const data = (await response.json()) as GifPreviewFrameData;
+        if (controller.signal.aborted) return;
+        rememberClientCache(gifPreviewCache, key, data, clientPreviewCacheLimit);
+        setLoadedPreview({ cacheKey: key });
+      } catch {
+        // Keep the poster visible when the animation is unavailable.
+      }
+    }
+
+    void loadAnimation();
+    return () => controller.abort();
+  }, [isAnimating, item, thumbnailSize]);
 
   return (
-    <>
-      <img
-        alt={item.title}
-        className={imageLoaded ? "is-loaded" : ""}
-        decoding="async"
-        loading="lazy"
-        onError={() => {
-          if (usePoster) setPosterFailed(true);
-          setLoadedImageSrc("");
-        }}
-        onLoad={() => setLoadedImageSrc(imageSrc)}
-        ref={rememberLoadedImage}
-        src={imageSrc}
-      />
-      {!imageLoaded ? <span className="gif-card__image-loader" aria-hidden="true" /> : null}
-    </>
+    <span className="gif-card__artwork" ref={artworkRef}>
+      {isAnimating && activePreview ? (
+        <GifCanvasPreview
+          alt={item.title}
+          fallbackSrc={imageSrc}
+          preview={activePreview}
+        />
+      ) : imageSrc && !imageFailed ? (
+        <img
+          alt={item.title}
+          className={imageLoaded ? "is-loaded" : ""}
+          decoding="async"
+          loading="lazy"
+          onError={() => {
+            setFailedImageSrc(imageSrc);
+            setLoadedImageSrc("");
+          }}
+          onLoad={() => setLoadedImageSrc(imageSrc)}
+          ref={rememberLoadedImage}
+          src={imageSrc}
+        />
+      ) : null}
+      {imageFailed && !(isAnimating && activePreview) ? <span className="gif-editor-note">Preview unavailable</span> : null}
+      {(!imageSrc || !imageLoaded) && !imageFailed && !(isAnimating && activePreview) ? <span className="gif-card__image-loader" aria-hidden="true" /> : null}
+    </span>
   );
 }
 
@@ -2062,48 +2161,25 @@ function NumberStepper({
   );
 }
 
-type Rgb = {
-  r: number;
-  g: number;
-  b: number;
-};
-
-type Hsl = {
-  h: number;
-  s: number;
-  l: number;
-};
-
-type PreviewColorSlot = GifColorSlot & {
-  rgb: Rgb;
-};
-
-const previewColorDistanceLimit = 128;
-
 function GifCanvasPreview({
   alt,
-  colorSlots,
-  colorTargets,
   fallbackSrc,
   onProgressChange,
   playing = true,
   preview,
   seekProgress = 0,
   seekVersion = 0,
-  stroke,
 }: GifCanvasPreviewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const onProgressChangeRef = useRef(onProgressChange);
   const playingRef = useRef(playing);
   const seekRef = useRef({ progress: seekProgress, version: seekVersion });
+  const playbackRef = useRef({ preview, elapsedTime: 0 });
   const rawFrames = useMemo(
     () => (preview ? decodePreviewData(preview.data) : null),
     [preview],
   );
-  const renderedFrames = useMemo(() => {
-    if (!preview || !rawFrames) return null;
-    return renderPreviewFrames(rawFrames, preview, colorSlots, colorTargets, stroke);
-  }, [colorSlots, colorTargets, preview, rawFrames, stroke]);
+  const renderedFrames = rawFrames;
 
   useEffect(() => {
     playingRef.current = playing;
@@ -2123,15 +2199,20 @@ function GifCanvasPreview({
 
     const activePreview = preview;
     const activeFrames = renderedFrames;
-    const context = canvas.getContext("2d");
-    if (!context) return undefined;
+    const context = canvas.getContext("2d", { alpha: true, desynchronized: false, colorSpace: "srgb" });
+    const frameCanvas = document.createElement("canvas");
+    frameCanvas.width = activePreview.width;
+    frameCanvas.height = activePreview.pageHeight;
+    const frameContext = frameCanvas.getContext("2d", { colorSpace: "srgb" });
+    if (!context || !frameContext) return undefined;
+    const imageData = frameContext.createImageData(activePreview.width, activePreview.pageHeight);
 
     const frameLength = activePreview.width * activePreview.pageHeight * 4;
     const frameDelays = Array.from({ length: activePreview.pages }, (_, index) =>
       Math.max(20, activePreview.delay[index] ?? 80),
     );
     const totalDuration = Math.max(1, frameDelays.reduce((total, delay) => total + delay, 0));
-    let elapsedTime = 0;
+    let elapsedTime = playbackRef.current.preview?.itemId === preview.itemId ? playbackRef.current.elapsedTime % totalDuration : 0;
     let frameIndex = 0;
     let previousTime = performance.now();
     let animationId = 0;
@@ -2140,11 +2221,16 @@ function GifCanvasPreview({
 
     canvas.width = activePreview.width;
     canvas.height = activePreview.pageHeight;
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = "high";
+    context.globalCompositeOperation = "copy";
 
     function drawFrame(index: number) {
       const offset = index * frameLength;
-      const frame = activeFrames.slice(offset, offset + frameLength);
-      context?.putImageData(new ImageData(frame, activePreview.width, activePreview.pageHeight), 0, 0);
+      imageData.data.set(activeFrames.subarray(offset, offset + frameLength));
+      frameContext?.putImageData(imageData, 0, 0);
+      // Present a complete frame, including transparent pixels, in one draw.
+      context?.drawImage(frameCanvas, 0, 0);
     }
 
     function getFrameIndex(time: number) {
@@ -2202,11 +2288,13 @@ function GifCanvasPreview({
       animationId = window.requestAnimationFrame(tick);
     }
 
-    drawFrame(0);
-    reportProgress(0);
+    frameIndex = getFrameIndex(elapsedTime);
+    drawFrame(frameIndex);
+    reportProgress(elapsedTime / totalDuration);
     animationId = window.requestAnimationFrame(tick);
 
     return () => {
+      playbackRef.current = { preview, elapsedTime };
       window.cancelAnimationFrame(animationId);
     };
   }, [preview, renderedFrames]);
@@ -2215,7 +2303,7 @@ function GifCanvasPreview({
     return <img alt={alt} src={fallbackSrc} />;
   }
 
-  return <canvas aria-label={alt} ref={canvasRef} role="img" />;
+  return <canvas aria-label={alt} height={preview.pageHeight} ref={canvasRef} role="img" width={preview.width} />;
 }
 
 function decodePreviewData(value: string): Uint8ClampedArray {
@@ -2229,296 +2317,15 @@ function decodePreviewData(value: string): Uint8ClampedArray {
   return data;
 }
 
-function getPreviewDuration(preview: GifPreviewFrameData): number {
-  const duration = preview.delay.reduce((total, delay) => total + delay, 0);
-  return Math.max(120, Math.min(12000, Math.round(duration || 2000)));
+function createGifProcessingCacheKey(item: GifItem, maxSize?: number): string {
+  const key = `v5:${item.id}:${item.updatedAt}:${item.bytes}`;
+  return maxSize === undefined ? key : `${key}:size=${maxSize}`;
 }
 
-function renderPreviewFrames(
-  rawFrames: Uint8ClampedArray,
-  preview: GifPreviewFrameData,
-  colorSlots: GifColorSlot[],
-  colorTargets: Record<string, string>,
-  stroke: StrokeWeight,
-): Uint8ClampedArray {
-  const output = new Uint8ClampedArray(rawFrames);
-  const slots = colorSlots.flatMap((slot) => {
-    const rgb = hexToRgb(slot.hex);
-    return rgb ? [{ ...slot, rgb }] : [];
-  });
-
-  if (slots.length === 0) return output;
-
-  const replacements = createPreviewReplacementMap(colorSlots, colorTargets);
-  applyPreviewColorReplacements(output, rawFrames, slots, replacements);
-
-  const strokeSlot = slots.find((slot) => slot.isStroke) ?? slots[0];
-  const strokeMask = createPreviewStrokeMask(rawFrames, slots, strokeSlot);
-  applyPreviewStrokeTone(output, strokeMask, preview, stroke);
-
-  return output;
-}
-
-function createPreviewReplacementMap(
-  colorSlots: GifColorSlot[],
-  colorTargets: Record<string, string>,
-): Map<string, Rgb> {
-  const replacements = new Map<string, Rgb>();
-
-  for (const slot of colorSlots) {
-    const source = normalizeHex(slot.hex);
-    const target = normalizeHex(colorTargets[source] ?? source);
-    const rgb = hexToRgb(target);
-
-    if (source !== target && rgb) {
-      replacements.set(source, rgb);
-    }
-  }
-
-  return replacements;
-}
-
-function applyPreviewColorReplacements(
-  output: Uint8ClampedArray,
-  rawFrames: Uint8ClampedArray,
-  slots: PreviewColorSlot[],
-  replacements: Map<string, Rgb>,
-): void {
-  if (replacements.size === 0) return;
-
-  for (let index = 0; index < rawFrames.length; index += 4) {
-    const alpha = rawFrames[index + 3];
-    if (alpha < 8) continue;
-
-    const pixel = {
-      r: rawFrames[index],
-      g: rawFrames[index + 1],
-      b: rawFrames[index + 2],
-    };
-    const nearest = findNearestPreviewSlot(pixel, slots);
-    if (!nearest || nearest.distance > previewColorDistanceLimit) continue;
-
-    const target = replacements.get(normalizeHex(nearest.slot.hex));
-    if (!target) continue;
-
-    const shifted = shiftPreviewPixelToTarget(pixel, nearest.slot.rgb, target);
-    output[index] = shifted.r;
-    output[index + 1] = shifted.g;
-    output[index + 2] = shifted.b;
-  }
-}
-
-function createPreviewStrokeMask(
-  rawFrames: Uint8ClampedArray,
-  slots: PreviewColorSlot[],
-  strokeSlot: PreviewColorSlot,
-): Uint8Array {
-  const mask = new Uint8Array(rawFrames.length / 4);
-
-  for (let index = 0, pixelIndex = 0; index < rawFrames.length; index += 4, pixelIndex += 1) {
-    const alpha = rawFrames[index + 3];
-    if (alpha < 8) continue;
-
-    const pixel = {
-      r: rawFrames[index],
-      g: rawFrames[index + 1],
-      b: rawFrames[index + 2],
-    };
-    const luminance = getLuminance(pixel);
-    const nearest = findNearestPreviewSlot(pixel, slots);
-    const strokeDistance = colorDistance(pixel, strokeSlot.rgb);
-    const isNearestStroke =
-      nearest?.slot.id === strokeSlot.id && nearest.distance <= 74 && strokeDistance <= 92;
-    const isCloseStrokeShade =
-      strokeDistance <= 58 && luminance < 130;
-
-    if (isNearestStroke || isCloseStrokeShade) {
-      mask[pixelIndex] = 1;
-    }
-  }
-
-  return mask;
-}
-
-function applyPreviewStrokeTone(
-  output: Uint8ClampedArray,
-  strokeMask: Uint8Array,
-  preview: GifPreviewFrameData,
-  stroke: StrokeWeight,
-): void {
-  for (let pixelIndex = 0; pixelIndex < strokeMask.length; pixelIndex += 1) {
-    if (!strokeMask[pixelIndex]) continue;
-
-    const dataIndex = pixelIndex * 4;
-    const toned = tonePreviewStrokePixel(
-      {
-        r: output[dataIndex],
-        g: output[dataIndex + 1],
-        b: output[dataIndex + 2],
-      },
-      stroke,
-    );
-
-    output[dataIndex] = toned.r;
-    output[dataIndex + 1] = toned.g;
-    output[dataIndex + 2] = toned.b;
-  }
-
-  if (stroke === "bold") {
-    expandPreviewBoldStroke(output, strokeMask, preview);
-  }
-}
-
-function tonePreviewStrokePixel(pixel: Rgb, stroke: StrokeWeight): Rgb {
-  const hsl = rgbToHsl(pixel);
-  const luminance = getLuminance(pixel);
-  const isNeutralDark = hsl.s < 0.22 && luminance < 132;
-  const isNeutralStroke = hsl.s < 0.3 && luminance < 210;
-
-  if (stroke === "light") {
-    if (isNeutralDark) {
-      return mixPreviewRgb(pixel, { r: 120, g: 132, b: 160 }, 0.95);
-    }
-
-    return hslToRgb({
-      h: hsl.h,
-      s: clamp(hsl.s * 0.9, 0, 1),
-      l: clamp(hsl.l + 0.25, 0.04, 0.96),
-    });
-  }
-
-  if (stroke === "regular") {
-    if (isNeutralStroke) {
-      return mixPreviewRgb(pixel, { r: 0, g: 2, b: 18 }, isNeutralDark ? 0.38 : 0.28);
-    }
-
-    return hslToRgb({
-      h: hsl.h,
-      s: clamp(hsl.s * 1.04, 0, 1),
-      l: clamp(hsl.l - 0.045, 0.02, 0.94),
-    });
-  }
-
-  if (isNeutralStroke) {
-    return mixPreviewRgb(pixel, { r: 0, g: 0, b: 0 }, isNeutralDark ? 1 : 0.76);
-  }
-
-  return hslToRgb({
-    h: hsl.h,
-    s: clamp(hsl.s * 1.16, 0, 1),
-    l: clamp(hsl.l - 0.28, 0.02, 0.94),
-  });
-}
-
-function expandPreviewBoldStroke(
-  output: Uint8ClampedArray,
-  strokeMask: Uint8Array,
-  preview: GifPreviewFrameData,
-): void {
-  const source = new Uint8ClampedArray(output);
-
-  for (let page = 0; page < preview.pages; page += 1) {
-    const pageOffset = page * preview.width * preview.pageHeight;
-
-    for (let y = 0; y < preview.pageHeight; y += 1) {
-      for (let x = 0; x < preview.width; x += 1) {
-        const pixelIndex = pageOffset + y * preview.width + x;
-        if (!strokeMask[pixelIndex]) continue;
-
-        const sourceIndex = pixelIndex * 4;
-        const strokeColor = {
-          r: source[sourceIndex],
-          g: source[sourceIndex + 1],
-          b: source[sourceIndex + 2],
-        };
-
-        for (let dy = -1; dy <= 1; dy += 1) {
-          for (let dx = -1; dx <= 1; dx += 1) {
-            if (dx === 0 && dy === 0) continue;
-
-            const distance = Math.sqrt(dx * dx + dy * dy);
-            if (distance > Math.SQRT2) {
-              continue;
-            }
-
-            const nx = x + dx;
-            const ny = y + dy;
-            if (nx < 0 || nx >= preview.width || ny < 0 || ny >= preview.pageHeight) continue;
-
-            const targetPixelIndex = pageOffset + ny * preview.width + nx;
-            if (strokeMask[targetPixelIndex]) continue;
-
-            const targetIndex = targetPixelIndex * 4;
-            const targetAlpha = source[targetIndex + 3];
-            const targetPixel = {
-              r: source[targetIndex],
-              g: source[targetIndex + 1],
-              b: source[targetIndex + 2],
-            };
-
-            if (!canReceivePreviewBoldStroke(targetPixel, targetAlpha)) continue;
-
-            const amount = distance <= 1 ? 0.88 : 0.54;
-            const blended = mixPreviewRgb(targetPixel, strokeColor, amount);
-            output[targetIndex] = blended.r;
-            output[targetIndex + 1] = blended.g;
-            output[targetIndex + 2] = blended.b;
-          }
-        }
-      }
-    }
-  }
-}
-
-function canReceivePreviewBoldStroke(pixel: Rgb, alpha: number): boolean {
-  if (alpha < 64) return false;
-
-  const hsl = rgbToHsl(pixel);
-  const luminance = getLuminance(pixel);
-  return (luminance > 242 && hsl.s < 0.16) || alpha >= 64;
-}
-
-function mixPreviewRgb(source: Rgb, target: Rgb, amount: number): Rgb {
-  return {
-    r: Math.round(source.r * (1 - amount) + target.r * amount),
-    g: Math.round(source.g * (1 - amount) + target.g * amount),
-    b: Math.round(source.b * (1 - amount) + target.b * amount),
-  };
-}
-
-function findNearestPreviewSlot(pixel: Rgb, slots: PreviewColorSlot[]) {
-  let nearest: { distance: number; slot: PreviewColorSlot } | null = null;
-
-  for (const slot of slots) {
-    const distance = colorDistance(pixel, slot.rgb);
-    if (!nearest || distance < nearest.distance) {
-      nearest = { distance, slot };
-    }
-  }
-
-  return nearest;
-}
-
-function shiftPreviewPixelToTarget(pixel: Rgb, source: Rgb, target: Rgb): Rgb {
-  const sourceHsl = rgbToHsl(source);
-  const pixelHsl = rgbToHsl(pixel);
-  const targetHsl = rgbToHsl(target);
-  const lightnessDelta = pixelHsl.l - sourceHsl.l;
-
-  return hslToRgb({
-    h: targetHsl.h,
-    s: Math.max(targetHsl.s, pixelHsl.s * 0.5),
-    l: clamp(targetHsl.l + lightnessDelta, 0.02, 0.98),
-  });
-}
-
-function createGifProcessingCacheKey(item: GifItem): string {
-  return `${item.id}:${item.updatedAt}:${item.bytes}`;
-}
-
-function createGifProcessingUrl(kind: "analyze" | "preview", item: GifItem): string {
-  const version = encodeURIComponent(`${item.updatedAt}:${item.bytes}`);
-  return `/api/gifs/${kind}/${item.id}?v=${version}`;
+function createGifProcessingUrl(kind: "analyze" | "preview", item: GifItem, maxSize?: number): string {
+  const version = encodeURIComponent(createGifProcessingCacheKey(item, maxSize));
+  const sizeQuery = maxSize === undefined ? "" : `&size=${maxSize}`;
+  return `/api/gifs/${kind}/${item.id}?v=${version}${sizeQuery}`;
 }
 
 function rememberClientCache<T>(
@@ -2669,96 +2476,6 @@ function waitForDownloadQueue(): Promise<void> {
   return new Promise((resolve) => {
     window.setTimeout(resolve, 160);
   });
-}
-
-function hexToRgb(hex: string): Rgb | null {
-  if (!isHexColor(hex)) return null;
-
-  const value = Number.parseInt(hex.slice(1), 16);
-
-  return {
-    r: (value >> 16) & 255,
-    g: (value >> 8) & 255,
-    b: value & 255,
-  };
-}
-
-function colorDistance(a: Rgb, b: Rgb): number {
-  const dr = a.r - b.r;
-  const dg = a.g - b.g;
-  const db = a.b - b.b;
-
-  return Math.sqrt(dr * dr + dg * dg + db * db);
-}
-
-function getLuminance({ r, g, b }: Rgb): number {
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-function rgbToHsl({ r, g, b }: Rgb): Hsl {
-  const rp = r / 255;
-  const gp = g / 255;
-  const bp = b / 255;
-  const max = Math.max(rp, gp, bp);
-  const min = Math.min(rp, gp, bp);
-  const delta = max - min;
-  const l = (max + min) / 2;
-
-  if (delta === 0) {
-    return { h: 0, s: 0, l };
-  }
-
-  const s = delta / (1 - Math.abs(2 * l - 1));
-  let hue = 0;
-
-  if (max === rp) {
-    hue = 60 * (((gp - bp) / delta) % 6);
-  } else if (max === gp) {
-    hue = 60 * ((bp - rp) / delta + 2);
-  } else {
-    hue = 60 * ((rp - gp) / delta + 4);
-  }
-
-  return { h: hue < 0 ? hue + 360 : hue, s, l };
-}
-
-function hslToRgb({ h, s, l }: Hsl): Rgb {
-  const c = (1 - Math.abs(2 * l - 1)) * s;
-  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
-  const m = l - c / 2;
-  let rp = 0;
-  let gp = 0;
-  let bp = 0;
-
-  if (h < 60) {
-    rp = c;
-    gp = x;
-  } else if (h < 120) {
-    rp = x;
-    gp = c;
-  } else if (h < 180) {
-    gp = c;
-    bp = x;
-  } else if (h < 240) {
-    gp = x;
-    bp = c;
-  } else if (h < 300) {
-    rp = x;
-    bp = c;
-  } else {
-    rp = c;
-    bp = x;
-  }
-
-  return {
-    r: Math.round((rp + m) * 255),
-    g: Math.round((gp + m) * 255),
-    b: Math.round((bp + m) * 255),
-  };
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
 }
 
 function normalizeHex(value: string): string {

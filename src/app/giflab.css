@@ -1592,13 +1592,26 @@ body.gif-body[data-gif-theme="dark"] .gif-error {
     #111720;
 }
 
+.gif-card__artwork {
+  display: grid;
+  place-items: center;
+  width: var(--gif-card-image-size);
+  height: var(--gif-card-image-size);
+}
+
 .gif-card__media img,
+.gif-card__media canvas,
 .gif-preview img,
 .gif-preview canvas {
   display: block;
   width: var(--gif-card-image-size);
   height: var(--gif-card-image-size);
   object-fit: contain;
+}
+
+.gif-card__media img,
+.gif-card__media canvas {
+  image-rendering: auto;
 }
 
 .gif-card__media img {
@@ -1612,6 +1625,11 @@ body.gif-body[data-gif-theme="dark"] .gif-error {
 
 .gif-card__media img.is-loaded {
   opacity: 1;
+}
+
+.gif-card__media canvas {
+  position: relative;
+  z-index: 1;
 }
 
 .gif-card__image-loader {
@@ -2217,6 +2235,7 @@ body.gif-body[data-gif-theme="dark"] .gif-preview__badge {
 .gif-editor-section {
   position: relative;
   display: grid;
+  min-width: 0;
   gap: 10px;
   margin-top: 18px;
 }
@@ -2284,15 +2303,27 @@ body.gif-body[data-gif-theme="dark"] .gif-color-slot.is-active {
   font-weight: 500;
 }
 
+.gif-analysis-error {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  color: var(--gif-muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
 .gif-color-popover {
   position: absolute;
   z-index: 12;
   top: calc(100% + 8px);
-  left: 0;
+  right: 0;
   display: grid;
+  box-sizing: border-box;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
-  width: min(348px, calc(100vw - 44px));
-  padding: 20px;
+  width: min(348px, 100%);
+  padding: 12px;
   border: 1px solid var(--gif-line);
   border-radius: 14px;
   background: var(--gif-surface);
@@ -2362,7 +2393,7 @@ body.gif-body[data-gif-theme="dark"] .gif-color-popover {
 .gif-color-popover__grid {
   display: grid;
   overflow: hidden;
-  grid-template-columns: repeat(12, 1fr);
+  grid-template-columns: repeat(8, minmax(0, 1fr));
   border-radius: 8px;
 }
 
@@ -2726,6 +2757,7 @@ body.gif-body[data-gif-theme="dark"] .gif-export-modal {
 .gif-export-controls,
 .gif-export-control {
   display: grid;
+  min-width: 0;
   gap: 10px;
 }
 
@@ -2735,8 +2767,8 @@ body.gif-body[data-gif-theme="dark"] .gif-export-modal {
 }
 
 .gif-export-segment {
-  display: grid;
-  grid-template-columns: 1fr 1fr 34px;
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -2752,11 +2784,14 @@ body.gif-body[data-gif-theme="dark"] .gif-export-modal {
 
 .gif-export-segment button {
   display: inline-flex;
+  flex: 1 0 auto;
   align-items: center;
   justify-content: center;
   gap: 8px;
+  padding: 0 8px;
   cursor: pointer;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .gif-export-segment button.is-active {
@@ -2769,33 +2804,47 @@ body.gif-body[data-gif-theme="dark"] .gif-export-modal {
 .gif-export-transparent-dot {
   width: 20px;
   height: 20px;
+  flex: 0 0 20px;
   border-radius: 50%;
   background: var(--export-background);
   box-shadow: inset 0 0 0 1px rgba(18, 19, 48, 0.12);
 }
 
 .gif-export-transparent-dot {
-  background: transparent;
+  background: conic-gradient(#d8dbe3 25%, #fff 0 50%, #d8dbe3 0 75%, #fff 0);
+  background-size: 8px 8px;
 }
 
 .gif-export-color-input {
   display: flex;
-  overflow: hidden;
+  width: fit-content;
+  max-width: 100%;
   align-items: center;
-  justify-content: center;
+  gap: 10px;
+  padding: 0 10px;
   cursor: pointer;
+}
+
+.gif-export-color-input:focus-within {
+  outline: 2px solid var(--gif-primary);
+  outline-offset: 2px;
 }
 
 .gif-export-color-input input {
-  width: 46px;
-  height: 46px;
-  border: 0;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  padding: 2px;
+  border: 1px solid var(--gif-line-strong);
+  border-radius: 4px;
+  background: var(--gif-surface);
   cursor: pointer;
 }
 
-.gif-export-color-input input:disabled {
-  cursor: not-allowed;
-  opacity: 0.32;
+.gif-export-color-value {
+  color: var(--gif-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 .gif-export-stepper {

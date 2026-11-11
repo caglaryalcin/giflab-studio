@@ -123,6 +123,13 @@ export interface GifColorAnalysis {
   itemId: string;
   colors: GifColorSlot[];
   stroke: StrokeWeight;
+  source: {
+    width: number;
+    height: number;
+    frames: number;
+    duration: number;
+    loop: number | null;
+  };
 }
 
 export interface GifPreviewFrameData {
@@ -139,13 +146,13 @@ export interface GifColorReplacement {
   target: string;
 }
 
-export type GifBackgroundMode = "solid" | "transparent";
+export type GifBackgroundMode = "original" | "solid" | "transparent";
 
 export interface GifExportSettings {
   backgroundColor: string;
   backgroundMode: GifBackgroundMode;
   delay: number;
-  loop: boolean;
+  loop: boolean | null;
   size: number;
 }
 

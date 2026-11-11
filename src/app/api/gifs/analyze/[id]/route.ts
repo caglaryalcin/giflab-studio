@@ -32,7 +32,7 @@ export async function GET(
 
   return Response.json(analysis, {
     headers: {
-      "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+      "Cache-Control": "no-store",
     },
   });
 }

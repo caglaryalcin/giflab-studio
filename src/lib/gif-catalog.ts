@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
-import { demoCatalogItems } from "@/lib/demo-catalog";
 import { getGifCacheFile, writeCacheFile } from "@/lib/gif-cache";
 import { createGifPoster } from "@/lib/gif-variant";
 import type {
@@ -117,9 +116,8 @@ export async function getGifCatalog(query: CatalogQuery = {}): Promise<GifCatalo
     force: query.refresh === true,
     warmPosters: query.refresh === true,
   });
-  const usingDemoCatalog = shouldUseDemoCatalog(archive);
-  const sourceItems: GifItem[] = usingDemoCatalog ? demoCatalogItems : archive.items.map(stripInternalFields);
-  const source = createSource(archive, usingDemoCatalog);
+  const sourceItems = archive.items.map(stripInternalFields);
+  const source = createSource(archive);
   const normalizedQuery = query.query?.trim().toLowerCase() ?? "";
   const normalizedCategory = query.category?.trim() ?? "";
   const limit = clampNumber(query.limit ?? defaultLimit, 1, maxLimit);
@@ -787,19 +785,13 @@ function getArchiveRoots(): { root: string; publicRoot: string; rootLabel: strin
   };
 }
 
-function createSource(archive: ArchiveCache, usingDemoCatalog: boolean): GifCatalogSource {
+function createSource(archive: ArchiveCache): GifCatalogSource {
   return {
-    mode: usingDemoCatalog ? "demo" : "archive",
+    mode: "archive",
     rootLabel: archive.rootLabel,
     usesFileProxy: archive.usesFileProxy,
     scannedAt: new Date(archive.scannedAt).toISOString(),
   };
-}
-
-function shouldUseDemoCatalog(archive: ArchiveCache): boolean {
-  return archive.items.length === 0 &&
-    process.env.NODE_ENV !== "production" &&
-    !process.env.GIF_ARCHIVE_DIR?.trim();
 }
 
 function stripInternalFields(item: ArchiveItem): GifItem {

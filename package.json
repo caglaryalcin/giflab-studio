@@ -19,7 +19,10 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "check": "npm run lint && npm run typecheck && npm run build"
+    "check": "npm run lint && npm run typecheck && npm run build",
+    "test": "tsx --test --test-concurrency=1 tests/color.test.ts tests/pipeline.test.ts tests/catalog.test.ts tests/analysis.test.ts",
+    "test:browser": "playwright test",
+    "test:api": "node tests/api-smoke.mjs"
   },
   "dependencies": {
     "lucide-react": "^1.6.0",
@@ -29,11 +32,14 @@
     "sharp": "^0.34.5"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.0",
     "@types/node": "^24",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "16.2.1",
+    "puppeteer-core": "^25.17.0",
+    "tsx": "^4.23.15",
     "typescript": "^5"
   }
 }
