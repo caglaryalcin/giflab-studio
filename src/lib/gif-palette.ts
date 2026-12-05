@@ -11,7 +11,6 @@ export interface GifStructure {
   headerEnd: number;
 }
 
-// Walk GIF blocks without decompressing or changing any LZW image data.
 export function readGifStructure(input: Buffer): GifStructure {
   let position = 13;
   function requireBytes(offset: number, length: number) {
@@ -74,7 +73,7 @@ export function readGifStructure(input: Buffer): GifStructure {
       position += 9;
       readTable(packed);
       requireBytes(position, 1);
-      position += 1; // LZW minimum code size.
+      position += 1;
       skipBlocks();
       result.frames.push({ offset, delayOffset, delay: delayOffset === null ? 0 : input.readUInt16LE(delayOffset) * 10 });
       delayOffset = null;

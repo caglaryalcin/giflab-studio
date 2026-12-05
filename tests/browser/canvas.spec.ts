@@ -25,7 +25,6 @@ function drawFrames({ data, width, height, pages }: FrameInput) {
   let maxColorError = 0;
   let totalColorError = 0;
   let channels = 0;
-  // Include jumps and the loop boundary to expose stale pixels/disposal bugs.
   for (const frame of [0, Math.min(20, pages - 1), pages - 1, 0]) {
     image.data.set(source.subarray(frame * frameLength, (frame + 1) * frameLength));
     stagingContext.putImageData(image, 0, 0);
@@ -61,7 +60,6 @@ async function createRenderer(browserName: string) {
   return { render: (input: FrameInput) => page.evaluate(drawFrames, input), close: () => browser.close(), version: browser.version() };
 }
 
-// Isolated renderer tests: they do not automate the user's UI acceptance.
 for (const fixture of ["synthetic", "light.gif"]) {
   test(fixture + ": browser canvas preserves recolored pixels, transparency and complete-frame replacement", async ({ browserName }) => {
     const realFile = path.resolve(process.env.GIF_REGRESSION_FILE ?? "public/gif-archive/light.gif");
@@ -78,7 +76,6 @@ for (const fixture of ["synthetic", "light.gif"]) {
       console.log("Renderer: " + renderer.version);
       const result = await renderer.render({ data: preview.data, width: preview.width, height: preview.pageHeight, pages: preview.pages });
       expect(result.alphaErrors).toBe(0);
-      // Premultiplied RGBA round trips can differ by up to two channel levels.
       expect(result.maxColorError).toBeLessThanOrEqual(3);
       expect(result.meanColorError).toBeLessThan(0.2);
     } finally {

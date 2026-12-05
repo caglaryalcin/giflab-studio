@@ -1,4 +1,3 @@
-/* eslint-disable @next/next/no-img-element */
 "use client";
 
 import {
@@ -2078,7 +2077,7 @@ function HoverAnimatedGif({ isAnimating, item }: HoverAnimatedGifProps) {
         rememberClientCache(gifPreviewCache, key, data, clientPreviewCacheLimit);
         setLoadedPreview({ cacheKey: key });
       } catch {
-        // Keep the poster visible when the animation is unavailable.
+        return;
       }
     }
 
@@ -2229,7 +2228,6 @@ function GifCanvasPreview({
       const offset = index * frameLength;
       imageData.data.set(activeFrames.subarray(offset, offset + frameLength));
       frameContext?.putImageData(imageData, 0, 0);
-      // Present a complete frame, including transparent pixels, in one draw.
       context?.drawImage(frameCanvas, 0, 0);
     }
 

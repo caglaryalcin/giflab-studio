@@ -248,7 +248,7 @@ async function writePersistedStatus(status: GifIndexStatus): Promise<void> {
   try {
     await writeCacheFile(getStatusSnapshotPath(), JSON.stringify(status));
   } catch {
-    // Live status is best-effort; indexing should continue even when the cache is read-only.
+    return;
   }
 }
 

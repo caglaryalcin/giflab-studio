@@ -3,6 +3,7 @@ import { readFile, readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { getGifCacheFile, writeCacheFile } from "@/lib/gif-cache";
 import { createGifPoster } from "@/lib/gif-variant";
+import { runtimePath } from "@/lib/runtime-path";
 import type {
   CatalogQuery,
   GifCatalogResponse,
@@ -276,7 +277,7 @@ async function warmPosterCache(
       try {
         await createGifPoster(item);
       } catch {
-        // A broken GIF should not block the whole archive index.
+        return;
       }
     }));
 
@@ -513,7 +514,7 @@ async function writeArchiveManifest(archive: ArchiveCache): Promise<void> {
   try {
     await writeCacheFile(getArchiveManifestPath(archive.root), JSON.stringify(manifest));
   } catch {
-    // The app can still run with in-memory results when the cache volume is not writable.
+    return;
   }
 }
 
@@ -540,7 +541,7 @@ async function writeArchiveCheckpoint(checkpoint: ArchiveScanCheckpoint): Promis
   try {
     await writeCacheFile(getArchiveCheckpointPath(checkpoint.root), JSON.stringify(checkpoint));
   } catch {
-    // Resume is best-effort; indexing can still complete without a writable checkpoint.
+    return;
   }
 }
 
@@ -548,7 +549,7 @@ async function removeArchiveCheckpoint(root: string): Promise<void> {
   try {
     await unlink(getArchiveCheckpointPath(root));
   } catch {
-    // Missing checkpoint is fine after a clean index write.
+    return;
   }
 }
 
@@ -775,7 +776,7 @@ function getArchiveRoots(): { root: string; publicRoot: string; rootLabel: strin
   const publicRoot = path.join(process.cwd(), "public");
   const configured = process.env.GIF_ARCHIVE_DIR?.trim();
   const root = configured
-    ? path.resolve(/* turbopackIgnore: true */ configured)
+    ? runtimePath.resolve(configured)
     : path.join(publicRoot, "gif-archive");
 
   return {

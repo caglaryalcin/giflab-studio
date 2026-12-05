@@ -16,7 +16,6 @@ import type {
   StrokeWeight,
 } from "@/types";
 
-// Archive files must remain replaceable/deletable while the studio is running.
 sharp.cache({ files: 0 });
 
 export type ExportVariantMode = "original" | "tint" | "hue";
@@ -371,7 +370,7 @@ async function writeBufferCache(filePath: string, data: Buffer): Promise<void> {
   try {
     await writeCacheFile(filePath, data);
   } catch {
-    // Processing should still succeed when the cache volume is unavailable.
+    return;
   }
 }
 
@@ -391,7 +390,7 @@ async function writeJsonCache<T>(filePath: string, data: T): Promise<void> {
   try {
     await writeCacheFile(filePath, JSON.stringify(data));
   } catch {
-    // Processing should still succeed when the cache volume is unavailable.
+    return;
   }
 }
 
@@ -659,8 +658,6 @@ function mergeBuckets(buckets: ColorBucket[]): ColorBucket[] {
     const target = groups.find((group) => colorDistance(group, bucket) < 18);
 
     if (target) {
-      // Keep the most frequent actual RGB value as the swatch. Averaging
-      // creates a color which may not occur anywhere in the GIF.
       target.count += bucket.count;
     } else {
       groups.push({ ...bucket });

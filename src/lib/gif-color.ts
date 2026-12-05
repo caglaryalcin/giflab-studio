@@ -17,7 +17,6 @@ function clampChannel(value: number): number {
   return Math.max(0, Math.min(255, Math.round(value)));
 }
 
-// Share the same mapping between the browser preview and the exported GIF.
 export function createColorReplacer(
   slots: readonly { hex: string }[],
   replacements: ReadonlyMap<string, Rgb>,
@@ -26,8 +25,6 @@ export function createColorReplacer(
     const source = readRgb(hex);
     return { source, target: replacements.get(hex.toLowerCase()) ?? source };
   });
-  // Opaque white is excluded from the editable palette, but participates in
-  // antialiased edges so recoloring cannot leak into the background.
   palette.push({ source: { r: 255, g: 255, b: 255 }, target: { r: 255, g: 255, b: 255 } });
   const cache = new Map<number, Rgb>();
 
@@ -54,8 +51,6 @@ export function createColorReplacer(
       }
       : { r: 0, g: 0, b: 0 };
 
-    // Edge pixels are mixtures of two palette colors. Carry their coverage
-    // through the replacement instead of assigning the whole pixel to one side.
     if (nearestDistance > 18) {
       let bestError = Math.min(9, nearestDistance);
       for (let a = 0; a < palette.length; a += 1) {

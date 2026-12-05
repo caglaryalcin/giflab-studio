@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { runtimePath } from "@/lib/runtime-path";
 
 export function createCacheHash(value: string): string {
   return createHash("sha1").update(value).digest("hex");
@@ -9,14 +10,14 @@ export function createCacheHash(value: string): string {
 export function getGifCacheRoot(): string {
   const configured = process.env.GIF_CACHE_DIR?.trim();
   return configured
-    ? path.resolve(/* turbopackIgnore: true */ configured)
-    : path.join(/* turbopackIgnore: true */ process.cwd(), "data", "cache");
+    ? runtimePath.resolve(configured)
+    : runtimePath.join(process.cwd(), "data", "cache");
 }
 
 export function getGifCacheFile(section: string, key: string, extension: string): string {
   const safeExtension = extension.replace(/^\./, "");
-  return path.join(
-    /* turbopackIgnore: true */ getGifCacheRoot(),
+  return runtimePath.join(
+    getGifCacheRoot(),
     section,
     `${createCacheHash(key)}.${safeExtension}`,
   );

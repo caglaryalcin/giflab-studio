@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { runtimePath } from "@/lib/runtime-path";
 import type { GifCollection, GifCollectionStore, GifItem, GifSourceMode } from "@/types";
 
 const defaultStore: GifCollectionStore = {
@@ -57,8 +58,8 @@ export function normalizeCollectionStore(input: unknown): GifCollectionStore {
 function getCollectionStorePath(): string {
   const configuredPath = process.env.GIF_COLLECTIONS_FILE?.trim();
   return configuredPath
-    ? path.resolve(/* turbopackIgnore: true */ configuredPath)
-    : path.join(/* turbopackIgnore: true */ process.cwd(), "data", "collections.json");
+    ? runtimePath.resolve(configuredPath)
+    : runtimePath.join(process.cwd(), "data", "collections.json");
 }
 
 function readCollections(value: unknown): GifCollection[] {
